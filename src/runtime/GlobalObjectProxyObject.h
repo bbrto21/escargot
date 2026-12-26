@@ -33,7 +33,7 @@ public:
         : DerivedObject(state, Object::PrototypeIsNull)
         , m_target(target)
         , m_securityCheckCallback(securityCheckCallback)
-        , m_returnsProperty(false)
+        , m_accessControl(AccessControl::SecurityCheck)
     {
     }
 
@@ -41,16 +41,24 @@ public:
         : DerivedObject(state, Object::PrototypeIsNull)
         , m_target(target)
         , m_securityCheckWithResult(callback)
-        , m_returnsProperty(true)
+        , m_accessControl(AccessControl::SecurityCheckWithResult)
     {
     }
 
-    GlobalObject* target()
+    GlobalObjectProxyObject(ExecutionState& state, Object* target, const GlobalObjectProxyObjectRef::CrossOriginHandler* crossOriginHandler)
+        : DerivedObject(state, Object::PrototypeIsNull)
+        , m_target(target)
+        , m_crossOriginHandler(crossOriginHandler)
+        , m_accessControl(AccessControl::CrossOriginHandler)
+    {
+    }
+
+    Object* target()
     {
         return m_target;
     }
 
-    void setTarget(GlobalObject* target)
+    void setTarget(Object* target)
     {
         m_target = target;
     }
@@ -104,20 +112,31 @@ public:
     }
 
 protected:
-    CompressibleHeapPointer<GlobalObject> m_target;
+    CompressibleHeapPointer<Object> m_target;
 
     // I use public type directly for performance
     union {
         GlobalObjectProxyObjectRef::SecurityCheckCallback m_securityCheckCallback;
         GlobalObjectProxyObjectRef::SecurityCheckWithResult m_securityCheckWithResult;
+        const GlobalObjectProxyObjectRef::CrossOriginHandler* m_crossOriginHandler;
     };
-    bool m_returnsProperty;
+    // tells which member of the union is set
+    enum class AccessControl : uint8_t {
+        SecurityCheck,
+        SecurityCheckWithResult,
+        CrossOriginHandler,
+    };
+    AccessControl m_accessControl;
 
     Optional<GlobalObjectProxyObject*> checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> name)
     {
+        if (m_accessControl == AccessControl::CrossOriginHandler) {
+            // crossOriginProperties() already checked the access
+            return Optional<GlobalObjectProxyObject*>();
+        }
         auto key = name ? OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(name.value().string())) : OptionalRef<AtomicStringRef>();
-        GlobalObject* target = m_target;
-        if (m_returnsProperty) {
+        Object* target = m_target;
+        if (m_accessControl == AccessControl::SecurityCheckWithResult) {
             auto result = m_securityCheckWithResult((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);
             if (result) {
                 ASSERT(type == GlobalObjectProxyObjectRef::Read && name);
@@ -129,6 +148,11 @@ protected:
         return Optional<GlobalObjectProxyObject*>();
     }
     Optional<GlobalObjectProxyObject*> checkPropertyRead(ExecutionState& state, const ObjectPropertyName& property);
+
+    // returns a value if the current realm must not reach the target
+    Optional<Object*> crossOriginProperties(ExecutionState& state);
+    ObjectGetResult crossOriginGetOwnProperty(ExecutionState& state, Object* exposed, const ObjectPropertyName& P);
+    void denyCrossOriginAccess(ExecutionState& state);
 };
 } // namespace Escargot
 

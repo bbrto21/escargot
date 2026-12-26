@@ -1682,6 +1682,27 @@ public:
     // it supplies the actual property value without reading the target global.
     using SecurityCheckWithResult = OptionalRef<GlobalObjectProxyObjectRef> (*)(ExecutionStateRef*, GlobalObjectProxyObjectRef*, GlobalObjectRef*, AccessOperationType, OptionalRef<AtomicStringRef>);
     static GlobalObjectProxyObjectRef* createWithSecurityCheckResult(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckWithResult callback);
+
+    // Lets the proxy answer as a cross-origin object of HTML, without reading its target.
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#cross-origin-objects
+    struct CrossOriginHandler {
+        // returns the object whose own properties the current realm may use,
+        // or an empty value if the current realm may access the target itself.
+        // accessors of the object are called with the original receiver
+        OptionalRef<ObjectRef> (*exposedProperties)(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy);
+        // called for a key which is not an own property of `exposed`. an array
+        // index is passed as a number. it should return the value of a
+        // read-only property, or define the property on `exposed` and return
+        // an empty value, or throw an error. the access is denied if it does
+        // none of them
+        OptionalRef<ValueRef> (*missingProperty)(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, ObjectRef* exposed, ValueRef* propertyName);
+        ValueVectorRef* (*ownPropertyKeys)(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy);
+        // called for every other operation. it should throw an error
+        void (*denyAccess)(ExecutionStateRef* state);
+    };
+    // the target can be any object. `handler` must outlive the proxy
+    static GlobalObjectProxyObjectRef* createWithCrossOriginHandler(ExecutionStateRef* state, ObjectRef* target, const CrossOriginHandler* handler);
+    // aborts if the target is not a global object
     GlobalObjectRef* target();
     void setTarget(GlobalObjectRef* target);
 };

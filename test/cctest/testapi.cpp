@@ -477,6 +477,115 @@ TEST(GlobalObject, SecurityCallbackSuppliesNamedChildProxy)
     EXPECT_TRUE(result.isSuccessful());
 }
 
+TEST(GlobalObject, CrossOriginHandlerHidesTarget)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto targetContext = createEscargotContext(g_instance.get());
+    // the target must not be consulted, even for a name which the handler exposes
+    eval(targetContext.get(), StringRef::createFromASCII("Object.defineProperty(globalThis, 'exposed', { get() { throw new Error('target getter called'); } });"
+                                                         "var receiver = 'target'; var secret = 'target';"));
+
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ContextRef* targetContext) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        // the test context is denied, any other one has access
+        static ContextRef* deniedContext;
+        static int definedCount;
+        deniedContext = state->context();
+        definedCount = 0;
+        static const Proxy::CrossOriginHandler handler = {
+            [](ExecutionStateRef* state, Proxy* proxy) -> OptionalRef<ObjectRef> {
+                if (state->context() == deniedContext) {
+                    return static_cast<ObjectRef*>(proxy->extraData());
+                }
+                return {};
+            },
+            [](ExecutionStateRef* state, Proxy*, ObjectRef* exposed, ValueRef* name) -> OptionalRef<ValueRef> {
+                if (name->isUInt32() && !name->asUInt32()) {
+                    return ValueRef::create(42);
+                }
+                if (name->isString() && name->asString()->equalsWithASCIIString("exposed", 7)) {
+                    definedCount++;
+                    auto getter = FunctionObjectRef::create(state, FunctionObjectRef::NativeFunctionInfo(AtomicStringRef::create(state->context(), "get exposed"), [](ExecutionStateRef*, ValueRef* thisValue, size_t, ValueRef**, bool) -> ValueRef* { return thisValue; }, 0, true, false));
+                    exposed->defineAccessorProperty(state, name, ObjectRef::AccessorPropertyDescriptor(getter, OptionalRef<ValueRef>(), ObjectRef::ConfigurablePresent));
+                    return {};
+                }
+                // the proxy must deny a name which the handler leaves unanswered
+                if (!name->isString() || !name->asString()->equalsWithASCIIString("unanswered", 10)) {
+                    state->throwException(StringRef::createFromASCII("denied"));
+                }
+                return {};
+            },
+            [](ExecutionStateRef* state, Proxy*) {
+                auto* keys = ValueVectorRef::create();
+                keys->pushBack(StringRef::createFromASCII("0"));
+                keys->pushBack(StringRef::createFromASCII("exposed"));
+                return keys;
+            },
+            [](ExecutionStateRef* state) { state->throwException(StringRef::createFromASCII("denied")); },
+        };
+        auto* proxy = Proxy::createWithCrossOriginHandler(state, targetContext->globalObject(), &handler);
+        proxy->setExtraData(ObjectRef::create(state));
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("proxy"), proxy, true, true, true);
+        targetContext->globalObject()->defineDataProperty(state, StringRef::createFromASCII("proxy"), proxy, true, true, true);
+        EXPECT_EQ(proxy->get(state, StringRef::createFromASCII("exposed")), proxy);
+        EXPECT_EQ(proxy->get(state, StringRef::createFromASCII("exposed")), proxy);
+        EXPECT_EQ(definedCount, 1);
+        return ValueRef::createUndefined(); }, targetContext.get());
+    EXPECT_TRUE(result.isSuccessful());
+
+    const char source[] = R"JS(
+        (() => {
+            const failed = [];
+            const check = (name, ok) => { if (!ok) failed.push(name); };
+            const denied = (name, f) => {
+                try { f(); failed.push(name); } catch (e) { check(name, e === 'denied'); }
+            };
+            const descriptor = Object.getOwnPropertyDescriptor(proxy, 'exposed');
+            check('getter of this realm', descriptor.get instanceof Function && !descriptor.enumerable && descriptor.configurable);
+            check('receiver', Reflect.get(proxy, 'exposed', failed) === failed);
+            check('index', proxy[0] === 42 && proxy['0'] === 42 && Object.getOwnPropertyDescriptor(proxy, 0).enumerable);
+            check('has', 'exposed' in proxy && 0 in proxy);
+            check('prototype', Object.getPrototypeOf(proxy) === null && !Reflect.setPrototypeOf(proxy, {}) && Reflect.setPrototypeOf(proxy, null));
+            check('extensible', Object.isExtensible(proxy) && !Reflect.preventExtensions(proxy));
+            check('ownKeys', Reflect.ownKeys(proxy).join() === '0,exposed' && Object.keys(proxy).join() === '0');
+            const seen = [];
+            for (const key in proxy) seen.push(key);
+            check('for-in', seen.join() === '0');
+            denied('get', () => proxy.secret);
+            denied('has', () => 'secret' in proxy);
+            denied('getOwnProperty', () => Object.getOwnPropertyDescriptor(proxy, 'secret'));
+            denied('set', () => { proxy.exposed = 1; });
+            denied('set index', () => { proxy[0] = 1; });
+            denied('unanswered get', () => proxy.unanswered);
+            denied('unanswered has', () => 'unanswered' in proxy);
+            denied('unanswered getOwnProperty', () => Object.getOwnPropertyDescriptor(proxy, 'unanswered'));
+            denied('unanswered set', () => { proxy.unanswered = 1; });
+            denied('define', () => Object.defineProperty(proxy, 'exposed', { value: 1 }));
+            denied('delete', () => delete proxy.exposed);
+            return failed.join() || 'ok';
+        })();
+    )JS";
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("cross-origin-proxy.js"), false), "ok");
+    EXPECT_EQ(evalScript(targetContext.get(), StringRef::createFromASCII("proxy.secret = proxy.secret + '!'; proxy.secret + secret"), StringRef::createFromASCII("cross-origin-proxy-target.js"), false), "target!target!");
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST(GlobalObjectDeathTest, CrossOriginProxyTargetMustBeGlobalObject)
+{
+    auto context = createEscargotContext(g_instance.get());
+    Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        static const Proxy::CrossOriginHandler handler = {
+            [](ExecutionStateRef*, Proxy*) -> OptionalRef<ObjectRef> { return {}; }, nullptr, nullptr, nullptr
+        };
+        auto* global = state->context()->globalObject();
+        EXPECT_EQ(Proxy::createWithCrossOriginHandler(state, global, &handler)->target(), global);
+        auto* proxy = Proxy::createWithCrossOriginHandler(state, ObjectRef::create(state), &handler);
+        EXPECT_DEATH(proxy->target(), "");
+        return ValueRef::createUndefined(); });
+}
+#endif
+
 static int g_proxyIndexReads;
 static int g_proxyUnnamedReads;
 

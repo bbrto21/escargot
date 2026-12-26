@@ -3409,9 +3409,16 @@ GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::createWithSecurityCheckR
     return toRef(new GlobalObjectProxyObject(*toImpl(state), toImpl(target), callback));
 }
 
+GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::createWithCrossOriginHandler(ExecutionStateRef* state, ObjectRef* target, const CrossOriginHandler* handler)
+{
+    return toRef(new GlobalObjectProxyObject(*toImpl(state), toImpl(target), handler));
+}
+
 GlobalObjectRef* GlobalObjectProxyObjectRef::target()
 {
-    return toRef(toImpl(this)->target());
+    Object* target = toImpl(this)->target();
+    RELEASE_ASSERT(target->isGlobalObject());
+    return toRef(target->asGlobalObject());
 }
 
 void GlobalObjectProxyObjectRef::setTarget(GlobalObjectRef* target)

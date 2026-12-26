@@ -20,6 +20,7 @@
 #include "Escargot.h"
 #include "GlobalObjectProxyObject.h"
 #include "heap/Heap.h"
+#include "api/internal/ValueAdapter.h"
 
 namespace Escargot {
 
@@ -46,8 +47,53 @@ Optional<GlobalObjectProxyObject*> GlobalObjectProxyObject::checkPropertyRead(Ex
     return checkSecurity(state, property.isUIntType() ? GlobalObjectProxyObjectRef::ReadIndex : GlobalObjectProxyObjectRef::Read, Optional<AtomicString>());
 }
 
+Optional<Object*> GlobalObjectProxyObject::crossOriginProperties(ExecutionState& state)
+{
+    if (m_accessControl != AccessControl::CrossOriginHandler) {
+        return nullptr;
+    }
+    auto exposed = m_crossOriginHandler->exposedProperties(toRef(&state), toRef(this));
+    return exposed ? toImpl(exposed.value()) : nullptr;
+}
+
+void GlobalObjectProxyObject::denyCrossOriginAccess(ExecutionState& state)
+{
+    m_crossOriginHandler->denyAccess(toRef(&state));
+    // continuing would report an operation which did not happen
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossorigingetownpropertyhelper-(-o,-p-)
+ObjectGetResult GlobalObjectProxyObject::crossOriginGetOwnProperty(ExecutionState& state, Object* exposed, const ObjectPropertyName& P)
+{
+    ObjectGetResult desc = exposed->getOwnProperty(state, P);
+    if (desc.hasValue()) {
+        return desc;
+    }
+    uint32_t index = P.tryToUseAsIndexProperty();
+    bool isIndex = index != Value::InvalidIndexPropertyValue;
+    Value key = isIndex ? Value(index) : P.toPlainValue();
+    auto value = m_crossOriginHandler->missingProperty(toRef(&state), toRef(this), toRef(exposed), toRef(key));
+    if (value) {
+        // the child window at an index is the only enumerable property
+        return ObjectGetResult(toImpl(value.value()), false, isIndex, true);
+    }
+    desc = exposed->getOwnProperty(state, P);
+    if (!desc.hasValue()) {
+        denyCrossOriginAccess(state);
+    }
+    return desc;
+}
+
 ObjectGetResult GlobalObjectProxyObject::get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver)
 {
+    if (auto exposed = crossOriginProperties(state)) {
+        ObjectGetResult desc = crossOriginGetOwnProperty(state, exposed.value(), P);
+        if (!desc.isDataProperty() && (!desc.jsGetterSetter()->hasGetter() || desc.jsGetterSetter()->getter().isUndefined())) {
+            denyCrossOriginAccess(state);
+        }
+        return desc;
+    }
     if (auto child = checkPropertyRead(state, P)) {
         return ObjectGetResult(Value(child.value()), false, false, true);
     }
@@ -56,6 +102,15 @@ ObjectGetResult GlobalObjectProxyObject::get(ExecutionState& state, const Object
 
 bool GlobalObjectProxyObject::set(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver)
 {
+    if (auto exposed = crossOriginProperties(state)) {
+        ObjectGetResult desc = crossOriginGetOwnProperty(state, exposed.value(), P);
+        if (desc.isDataProperty() || !desc.jsGetterSetter()->hasSetter() || desc.jsGetterSetter()->setter().isUndefined()) {
+            denyCrossOriginAccess(state);
+        }
+        Value argument = v;
+        Object::call(state, desc.jsGetterSetter()->setter(), receiver, 1, &argument);
+        return true;
+    }
     if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
         checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Write, P.objectStructurePropertyName().asAtomicString());
     } else {
@@ -66,6 +121,9 @@ bool GlobalObjectProxyObject::set(ExecutionState& state, const ObjectPropertyNam
 
 ObjectHasPropertyResult GlobalObjectProxyObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+    if (auto exposed = crossOriginProperties(state)) {
+        return crossOriginGetOwnProperty(state, exposed.value(), P);
+    }
     if (auto child = checkPropertyRead(state, P)) {
         return ObjectGetResult(Value(child.value()), false, false, true);
     }
@@ -74,6 +132,9 @@ ObjectHasPropertyResult GlobalObjectProxyObject::hasProperty(ExecutionState& sta
 
 ObjectGetResult GlobalObjectProxyObject::getOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+    if (auto exposed = crossOriginProperties(state)) {
+        return crossOriginGetOwnProperty(state, exposed.value(), P);
+    }
     if (auto child = checkPropertyRead(state, P)) {
         return ObjectGetResult(Value(child.value()), false, false, true);
     }
@@ -82,6 +143,9 @@ ObjectGetResult GlobalObjectProxyObject::getOwnProperty(ExecutionState& state, c
 
 bool GlobalObjectProxyObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc)
 {
+    if (crossOriginProperties(state)) {
+        denyCrossOriginAccess(state);
+    }
     if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
         checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Write, P.objectStructurePropertyName().asAtomicString());
     } else {
@@ -92,6 +156,9 @@ bool GlobalObjectProxyObject::defineOwnProperty(ExecutionState& state, const Obj
 
 bool GlobalObjectProxyObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+    if (crossOriginProperties(state)) {
+        denyCrossOriginAccess(state);
+    }
     if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
         checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Write, P.objectStructurePropertyName().asAtomicString());
     } else {
@@ -102,42 +169,80 @@ bool GlobalObjectProxyObject::deleteOwnProperty(ExecutionState& state, const Obj
 
 Value GlobalObjectProxyObject::getPrototype(ExecutionState& state)
 {
+    if (crossOriginProperties(state)) {
+        return Value(Value::Null);
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
     return m_target->getPrototype(state);
 }
 
 Object* GlobalObjectProxyObject::getPrototypeObject(ExecutionState& state)
 {
+    if (crossOriginProperties(state)) {
+        return nullptr;
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
     return m_target->getPrototypeObject(state);
 }
 
 bool GlobalObjectProxyObject::setPrototype(ExecutionState& state, const Value& proto)
 {
+    if (crossOriginProperties(state)) {
+        return proto.isNull();
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Write, Optional<AtomicString>());
     return m_target->setPrototype(state, proto);
 }
 
 Object::OwnPropertyKeyVector GlobalObjectProxyObject::ownPropertyKeys(ExecutionState& state)
 {
+    if (crossOriginProperties(state)) {
+        auto* keys = m_crossOriginHandler->ownPropertyKeys(toRef(&state), toRef(this));
+        OwnPropertyKeyVector result;
+        for (size_t i = 0; i < keys->size(); i++) {
+            result.pushBack(toImpl(keys->at(i)));
+        }
+        return result;
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
     return m_target->ownPropertyKeys(state);
 }
 
 void GlobalObjectProxyObject::enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey)
 {
+    if (crossOriginProperties(state)) {
+        for (const Value& key : ownPropertyKeys(state)) {
+            if (shouldSkipSymbolKey && key.isSymbol()) {
+                continue;
+            }
+            ObjectPropertyName name(state, key);
+            ObjectGetResult result = getOwnProperty(state, name);
+            int attribute = ObjectStructurePropertyDescriptor::ConfigurablePresent | (result.isEnumerable() ? ObjectStructurePropertyDescriptor::EnumerablePresent : 0);
+            auto desc = ObjectStructurePropertyDescriptor::createDataDescriptor(static_cast<ObjectStructurePropertyDescriptor::PresentAttribute>(attribute));
+            if (!callback(state, this, name, desc, data)) {
+                break;
+            }
+        }
+        return;
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
     m_target->enumeration(state, callback, data, shouldSkipSymbolKey);
 }
 
 bool GlobalObjectProxyObject::isExtensible(ExecutionState& state)
 {
+    if (crossOriginProperties(state)) {
+        return true;
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
     return m_target->isExtensible(state);
 }
 
 bool GlobalObjectProxyObject::preventExtensions(ExecutionState& state)
 {
+    if (crossOriginProperties(state)) {
+        return false;
+    }
     checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Write, Optional<AtomicString>());
     return m_target->preventExtensions(state);
 }
