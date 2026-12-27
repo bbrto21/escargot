@@ -6267,6 +6267,64 @@ TEST(GCLeak, MostlyASCIIUTF8SourceIsKeptAsBytes)
     instance.release();
 }
 
+TEST(GlobalObject, DeleteVirtualIdentifier)
+{
+    PersistentRefHolder<ContextRef> context = createEscargotContext(g_instance.get());
+    context->setVirtualIdentifierCallback([](ExecutionStateRef* state, ValueRef* name) -> OptionalRef<ValueRef> {
+        StringRef* key = name->toString(state);
+        if (key->equalsWithASCIIString("0", 1) || key->equalsWithASCIIString("virtualName", 11)) {
+            return ValueRef::create(StringRef::createFromASCII("virtual"));
+        }
+        return OptionalRef<ValueRef>();
+    });
+
+    const char script[] = "var stored = 'stored';\n"
+                          "globalThis.configurable = 'configurable';\n"
+                          "globalThis[1] = 'one';\n"
+                          "var count = Object.getOwnPropertyNames(globalThis).length;\n"
+                          "testAssert(delete globalThis.virtualName, true);\n"
+                          "testAssert(delete virtualName, true);\n"
+                          "testAssert(globalThis[0], 'virtual');\n"
+                          "testAssert(virtualName, 'virtual');\n"
+                          "testAssert(Object.getOwnPropertyNames(globalThis).length, count);\n"
+                          "testAssert(stored, 'stored');\n"
+                          "testAssert(configurable, 'configurable');\n"
+                          "testAssert(delete globalThis[2], true);\n"
+                          "testAssert(delete globalThis[1], true);\n"
+                          "testAssert(1 in globalThis, false);\n"
+                          "testAssert(delete globalThis.configurable, true);\n"
+                          "testAssert('configurable' in globalThis, false);\n"
+                          "testAssert(stored, 'stored');\n";
+    eval(context.get(), StringRef::createFromASCII(script));
+
+    context.release();
+}
+
+TEST(ObjectTemplate, DeletePropertyOfHandlerWithoutDeleter)
+{
+    ObjectTemplateRef* tpl = ObjectTemplateRef::create();
+    ObjectTemplatePropertyHandlerConfiguration handler;
+    handler.getter = [](ExecutionStateRef* state, ObjectRef* self, ValueRef* receiver, void* data, ValueRef* propertyName) -> OptionalRef<ValueRef> {
+        if (propertyName->isString() && propertyName->asString()->equalsWithASCIIString("handled", 7)) {
+            return OptionalRef<ValueRef>(ValueRef::create(1));
+        }
+        return OptionalRef<ValueRef>();
+    };
+    tpl->setNamedPropertyHandler(handler);
+
+    ObjectRef* obj = tpl->instantiate(g_context.get());
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ObjectRef* obj) -> ValueRef* {
+        auto name = [](const char* s) { return StringRef::createFromASCII(s, strlen(s)); };
+        obj->set(state, name("a"), ValueRef::create(2));
+        obj->set(state, name("b"), ValueRef::create(3));
+        EXPECT_TRUE(obj->deleteOwnProperty(state, name("handled")));
+        EXPECT_TRUE(obj->get(state, name("handled"))->equalsTo(state, ValueRef::create(1)));
+        EXPECT_TRUE(obj->get(state, name("a"))->equalsTo(state, ValueRef::create(2)));
+        EXPECT_TRUE(obj->get(state, name("b"))->equalsTo(state, ValueRef::create(3)));
+        return ValueRef::createUndefined(); }, obj);
+    EXPECT_TRUE(result.isSuccessful());
+}
+
 TEST(EvaluateJob, Job)
 {
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
