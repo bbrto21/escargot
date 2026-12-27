@@ -1089,7 +1089,12 @@ bool Object::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& 
 {
     auto result = getOwnProperty(state, P);
     if (result.hasValue() && result.isConfigurable()) {
-        deleteOwnProperty(state, findPropertyInStructure(P).first);
+        // getOwnProperty() is virtual and can report a property which is not
+        // stored in this object, e.g. a virtual identifier of the global object
+        size_t idx = findPropertyInStructure(P).first;
+        if (idx != SIZE_MAX) {
+            deleteOwnProperty(state, idx);
+        }
         return true;
     } else if (result.hasValue() && !result.isConfigurable()) {
         return false;
