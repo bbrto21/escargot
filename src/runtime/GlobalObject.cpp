@@ -394,9 +394,11 @@ bool GlobalObject::defineOwnProperty(ExecutionState& state, const ObjectProperty
     }
     return DerivedObject::defineOwnProperty(state, P, desc);
 }
+#endif
 
 bool GlobalObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
     if (UNLIKELY(m_temporalAvailability == TemporalAvailability::Pending)
         && !P.isUIntType()
         && P.objectStructurePropertyName() == state.context()->staticStrings().lazyCapitalTemporal()) {
@@ -408,9 +410,19 @@ bool GlobalObject::deleteOwnProperty(ExecutionState& state, const ObjectProperty
         }
         return true;
     }
+#endif
+    // An index which only the virtual identifier callback answers is a child
+    // window of a browser. It cannot be deleted although it is configurable.
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#windowproxy-delete
+    if (UNLIKELY((bool)m_context->virtualIdentifierCallback())
+        && P.tryToUseAsIndexProperty() != Value::InvalidIndexPropertyValue
+        && findPropertyInStructure(P).first == SIZE_MAX) {
+        return !getOwnProperty(state, P).hasValue();
+    }
     return Object::deleteOwnProperty(state, P);
 }
 
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
 void GlobalObject::enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey)
 {
     ensureTemporalAvailability(state);
