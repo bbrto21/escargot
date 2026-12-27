@@ -416,10 +416,10 @@ public:
 
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+    virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 
 #if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
-    virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual bool hasOwnEnumeration() const override
     {
         return m_temporalAvailability == TemporalAvailability::Pending;
